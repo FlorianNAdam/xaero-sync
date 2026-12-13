@@ -6,7 +6,7 @@ use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const STATE_VERSION: u32 = 1;
 
@@ -133,19 +133,19 @@ fn waypoint_files(profile: &Path) -> Result<BTreeSet<String>> {
     Ok(result)
 }
 
-pub fn sync_waypoints(
-    profiles: &Instances,
-    shared: &Path,
-    proc: &Path,
-    newest_wins: bool,
-) -> Result<bool> {
+enum Merged {
+    Ready(String),
+    Conflict(String),
+}
+
+fn load_state(shared: &Path) -> Result<(SyncState, Option<String>, PathBuf)> {
     let state_path = checked_path(shared, "xaero-sync-state.json")?;
     let original_state = match fs::read_to_string(&state_path) {
         Ok(content) => Some(content),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    let mut state: SyncState = if let Some(content) = &original_state {
+    let state: SyncState = if let Some(content) = &original_state {
         serde_json::from_str(content)?
     } else {
         SyncState {
@@ -156,6 +156,10 @@ pub fn sync_waypoints(
     if state.version != STATE_VERSION {
         return Err(anyhow!("unrecognized Xaero sync state version"));
     }
+    Ok((state, original_state, state_path))
+}
+
+fn track_instances(state: &mut SyncState, profiles: &Instances) {
     // A stable ID can move when nixrinth replaces an instance. A newly resolved
     // directory must receive the base, not delete data it has never seen.
     for (id, path) in profiles {
@@ -168,6 +172,12 @@ pub fn sync_waypoints(
         }
         state.instances.insert(id.clone(), path.clone());
     }
+}
+
+fn collect_files(
+    profiles: &Instances,
+    state: &SyncState,
+) -> Result<(BTreeMap<String, BTreeSet<String>>, BTreeSet<String>)> {
     let mut names = BTreeMap::new();
     let mut paths: BTreeSet<String> = state.files.keys().cloned().collect();
     for (name, profile) in profiles {
@@ -175,66 +185,146 @@ pub fn sync_waypoints(
         paths.extend(files.iter().cloned());
         names.insert(name.clone(), files);
     }
+    Ok((names, paths))
+}
+
+fn read_copies(
+    relative: &str,
+    profiles: &Instances,
+    names: &BTreeMap<String, BTreeSet<String>>,
+    state: &SyncState,
+) -> Result<(String, Vec<String>, Vec<PathBuf>)> {
+    let base = state.files.get(relative).cloned().unwrap_or_default();
+    let mut copies = Vec::new();
+    let mut destinations = Vec::new();
+    for (name, profile) in profiles {
+        let path = checked_path(profile, &format!("xaero/minimap/{relative}"))?;
+        let present = names[name].contains(relative);
+        if !present && path.exists() {
+            return Err(anyhow!(
+                "unrecognized waypoint file; leaving it untouched: {}",
+                path.display()
+            ));
+        }
+        let mut text = if present {
+            fs::read_to_string(&path)?
+        } else {
+            String::new()
+        };
+        if !present
+            && !state
+                .seen
+                .get(name)
+                .is_some_and(|seen| seen.iter().any(|value| value == relative))
+        {
+            text = base.clone();
+        }
+        copies.push(text);
+        destinations.push(path);
+    }
+    Ok((base, copies, destinations))
+}
+
+fn merge_file(
+    relative: &str,
+    base: &str,
+    copies: &[String],
+    profiles: &Instances,
+    newest_wins: bool,
+) -> Merged {
+    match merge_waypoints(base, copies) {
+        Ok(value) => Merged::Ready(value),
+        Err(error) if !newest_wins => Merged::Conflict(format!("{relative}: {error}")),
+        Err(error) => {
+            let chosen = copies
+                .iter()
+                .zip(profiles.values())
+                .filter_map(|(text, profile)| {
+                    let path = profile.join("xaero/minimap").join(relative);
+                    fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .map(|time| (time, text.clone()))
+                })
+                .max_by_key(|(time, _)| *time)
+                .map(|(_, text)| text)
+                .unwrap_or_else(|| base.to_string());
+            warn!("Xaero waypoint conflict (newest-wins): {relative}: {error}");
+            Merged::Ready(chosen)
+        }
+    }
+}
+
+fn write_merged(
+    relative: &str,
+    merged: &str,
+    profiles: &Instances,
+    destinations: &[PathBuf],
+    copies: &[String],
+) -> Result<usize> {
+    let mut updated = 0;
+    for ((id, path), current) in profiles.keys().zip(destinations).zip(copies) {
+        if current.as_str() != merged || !path.exists() {
+            write_atomic(path, merged)?;
+            updated += 1;
+            debug!("Updated {}: {relative}", id);
+        }
+    }
+    if updated == 0 {
+        debug!("Unchanged: {relative}");
+    }
+    Ok(updated)
+}
+
+fn record_file(state: &mut SyncState, profiles: &Instances, relative: &str, merged: String) {
+    state.files.insert(relative.to_string(), merged);
+    for name in profiles.keys() {
+        let seen = state.seen.entry(name.clone()).or_default();
+        if !seen.iter().any(|value| value == relative) {
+            seen.push(relative.to_string());
+            seen.sort();
+        }
+    }
+}
+
+fn save_state(state: &SyncState, state_path: &Path, original_state: Option<&str>) -> Result<()> {
+    let updated_state = format!("{}\n", serde_json::to_string_pretty(state)?);
+    if original_state != Some(updated_state.as_str()) {
+        write_atomic(state_path, &updated_state)?;
+    }
+    Ok(())
+}
+
+fn validate_relative(relative: &str) -> Result<()> {
+    if Path::new(relative)
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        Ok(())
+    } else {
+        Err(anyhow!("invalid waypoint path in sync state: {relative}"))
+    }
+}
+
+pub fn sync_waypoints(
+    profiles: &Instances,
+    shared: &Path,
+    proc: &Path,
+    newest_wins: bool,
+) -> Result<bool> {
+    let (mut state, original_state, state_path) = load_state(shared)?;
+    track_instances(&mut state, profiles);
+    let (names, paths) = collect_files(profiles, &state)?;
     let mut conflicts = Vec::new();
     let mut updated = 0;
     for relative in &paths {
-        if !Path::new(relative)
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
-        {
-            return Err(anyhow!("invalid waypoint path in sync state: {relative}"));
-        }
-        let base = state.files.get(relative).cloned().unwrap_or_default();
-        let mut copies = Vec::new();
-        let mut destinations = Vec::new();
-        for (name, profile) in profiles {
-            let path = checked_path(profile, &format!("xaero/minimap/{relative}"))?;
-            let present = names[name].contains(relative);
-            if !present && path.exists() {
-                return Err(anyhow!(
-                    "unrecognized waypoint file; leaving it untouched: {}",
-                    path.display()
-                ));
-            }
-            let mut text = if present {
-                fs::read_to_string(&path)?
-            } else {
-                String::new()
-            };
-            if !present
-                && !state
-                    .seen
-                    .get(name)
-                    .is_some_and(|seen| seen.contains(relative))
-            {
-                text = base.clone();
-            }
-            copies.push(text);
-            destinations.push(path);
-        }
-        let merged = match merge_waypoints(&base, &copies) {
-            Ok(value) => value,
-            Err(error) => {
-                if newest_wins {
-                    let chosen = copies
-                        .iter()
-                        .zip(profiles.values())
-                        .filter_map(|(text, profile)| {
-                            let path = profile.join("xaero/minimap").join(relative);
-                            fs::metadata(&path)
-                                .and_then(|m| m.modified())
-                                .ok()
-                                .map(|t| (t, text.clone()))
-                        })
-                        .max_by_key(|(t, _)| *t)
-                        .map(|(_, t)| t)
-                        .unwrap_or_else(|| base.clone());
-                    warn!("Xaero waypoint conflict (newest-wins): {relative}: {error}");
-                    chosen
-                } else {
-                    conflicts.push(format!("{relative}: {error}"));
-                    continue;
-                }
+        validate_relative(relative)?;
+        let (base, copies, destinations) = read_copies(relative, profiles, &names, &state)?;
+        let merged = match merge_file(relative, &base, &copies, profiles, newest_wins) {
+            Merged::Ready(merged) => merged,
+            Merged::Conflict(conflict) => {
+                conflicts.push(conflict);
+                continue;
             }
         };
         if minecraft_running(profiles, proc)? {
@@ -242,31 +332,10 @@ pub fn sync_waypoints(
                 "Minecraft started during synchronization; retry after it closes"
             ));
         }
-        let mut file_updated = false;
-        for ((id, path), current) in profiles.keys().zip(&destinations).zip(&copies) {
-            if current != &merged || !path.exists() {
-                write_atomic(path, &merged)?;
-                updated += 1;
-                file_updated = true;
-                debug!("Updated {}: {relative}", id);
-            }
-        }
-        if !file_updated {
-            debug!("Unchanged: {relative}");
-        }
-        state.files.insert(relative.clone(), merged);
-        for name in profiles.keys() {
-            let seen = state.seen.entry(name.clone()).or_default();
-            if !seen.contains(relative) {
-                seen.push(relative.clone());
-                seen.sort();
-            }
-        }
+        updated += write_merged(relative, &merged, profiles, &destinations, &copies)?;
+        record_file(&mut state, profiles, relative, merged);
     }
-    let updated_state = format!("{}\n", serde_json::to_string_pretty(&state)?);
-    if original_state.as_ref() != Some(&updated_state) {
-        write_atomic(&state_path, &updated_state)?;
-    }
+    save_state(&state, &state_path, original_state.as_deref())?;
     for conflict in &conflicts {
         warn!("Xaero conflict (left unchanged): {conflict}");
     }
