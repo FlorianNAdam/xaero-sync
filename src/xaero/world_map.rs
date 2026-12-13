@@ -1,6 +1,7 @@
 use crate::Result;
 use crate::common::{checked_path, copy_atomic, minecraft_running};
 use crate::config::Instances;
+use anyhow::anyhow;
 use log::{debug, warn};
 use std::fs;
 use std::path::Path;
@@ -20,15 +21,19 @@ fn copy_missing_tree(source: &Path, target: &Path, newest_wins: bool) -> Result<
         let target_path = target.join(entry.file_name());
         let meta = fs::symlink_metadata(&source_path)?;
         if meta.file_type().is_symlink() {
-            return Err(format!("unexpected Xaero symlink: {}", source_path.display()).into());
+            return Err(anyhow!(
+                "unexpected Xaero symlink: {}",
+                source_path.display()
+            ));
         }
         if meta.is_dir() {
             if fs::symlink_metadata(&target_path).is_ok() {
                 let target_meta = fs::symlink_metadata(&target_path)?;
                 if target_meta.is_symlink() {
-                    return Err(
-                        format!("unexpected Xaero symlink: {}", target_path.display()).into(),
-                    );
+                    return Err(anyhow!(
+                        "unexpected Xaero symlink: {}",
+                        target_path.display()
+                    ));
                 }
                 if !target_meta.is_dir() {
                     debug!(
@@ -50,9 +55,10 @@ fn copy_missing_tree(source: &Path, target: &Path, newest_wins: bool) -> Result<
             match fs::symlink_metadata(&target_path) {
                 Ok(target_meta) => {
                     if target_meta.is_symlink() {
-                        return Err(
-                            format!("unexpected Xaero symlink: {}", target_path.display()).into(),
-                        );
+                        return Err(anyhow!(
+                            "unexpected Xaero symlink: {}",
+                            target_path.display()
+                        ));
                     }
                     if newest_wins && target_meta.is_file() {
                         let source_mtime = meta.modified()?;
@@ -96,9 +102,9 @@ pub fn sync_world_map(
                 fs::create_dir_all(&target)?;
             }
             if minecraft_running(profiles, proc)? {
-                return Err(
-                    "Minecraft started during Xaero map sync; retry after it closes".into(),
-                );
+                return Err(anyhow!(
+                    "Minecraft started during Xaero map sync; retry after it closes"
+                ));
             }
             let (c, o) = copy_missing_tree(&source, &target, newest_wins)?;
             copied += c;

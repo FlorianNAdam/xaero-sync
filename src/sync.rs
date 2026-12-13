@@ -4,6 +4,7 @@ use crate::{
     config::{Config, ConflictPolicy, Instances},
     xaero,
 };
+use anyhow::anyhow;
 use log::{info, warn};
 use std::{
     fs::{self, OpenOptions},
@@ -18,9 +19,10 @@ fn private_data(path: &Path) -> Result<()> {
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => {
-                return Err(
-                    format!("expected a private Xaero directory: {}", path.display()).into(),
-                );
+                return Err(anyhow!(
+                    "expected a private Xaero directory: {}",
+                    path.display()
+                ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -51,16 +53,15 @@ pub fn run(config: &Config, proc: &Path) -> Result<()> {
                 Err(error) => return Err(error.into()),
             };
             if !path.is_dir() {
-                return Err(format!("instance {id} is not a directory").into());
+                return Err(anyhow!("instance {id} is not a directory"));
             }
             if paths
                 .iter()
                 .any(|other| path.starts_with(other) || other.starts_with(&path))
             {
-                return Err(format!(
+                return Err(anyhow!(
                     "instance {id}: instance paths must not overlap or alias each other"
-                )
-                .into());
+                ));
             }
             paths.push(path.clone());
             instances.insert(id.clone(), path);
@@ -73,7 +74,9 @@ pub fn run(config: &Config, proc: &Path) -> Result<()> {
         .iter()
         .any(|path| state_directory.starts_with(path) || path.starts_with(&state_directory))
     {
-        return Err("state_directory must be separate from instance directories".into());
+        return Err(anyhow!(
+            "state_directory must be separate from instance directories"
+        ));
     }
     let lock = OpenOptions::new()
         .write(true)
@@ -112,7 +115,7 @@ pub fn run(config: &Config, proc: &Path) -> Result<()> {
                     group.waypoints.conflict_policy == ConflictPolicy::NewestWins,
                 )?
             {
-                return Err("waypoint conflicts need manual resolution".into());
+                return Err(anyhow!("waypoint conflicts need manual resolution"));
             }
             Ok(())
         })();
@@ -123,7 +126,7 @@ pub fn run(config: &Config, proc: &Path) -> Result<()> {
     if failures.is_empty() {
         Ok(())
     } else {
-        Err(failures.join("; ").into())
+        Err(anyhow!("{}", failures.join("; ")))
     }
 }
 

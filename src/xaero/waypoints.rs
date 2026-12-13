@@ -1,6 +1,7 @@
 use crate::Result;
 use crate::common::{checked_path, minecraft_running, write_atomic};
 use crate::config::Instances;
+use anyhow::anyhow;
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,7 +33,7 @@ fn parse_waypoints(text: &str) -> Result<(Vec<String>, BTreeMap<Key, String>)> {
             || !matches!(fields[7], "true" | "false")
             || fields[8].parse::<u32>().is_err()
         {
-            return Err(format!("unrecognized waypoint entry: {line}").into());
+            return Err(anyhow!("unrecognized waypoint entry: {line}"));
         }
         let coords = if matches!(fields[8], "1" | "2") {
             fields[3..6]
@@ -44,7 +45,7 @@ fn parse_waypoints(text: &str) -> Result<(Vec<String>, BTreeMap<Key, String>)> {
         };
         let key = (fields[9].into(), fields[1].into(), fields[8].into(), coords);
         if entries.insert(key.clone(), line.to_string()).is_some() {
-            return Err(format!("duplicate waypoint identity: {key:?}").into());
+            return Err(anyhow!("duplicate waypoint identity: {key:?}"));
         }
     }
     Ok((header, entries))
@@ -67,7 +68,7 @@ pub fn merge_waypoints(base: &str, copies: &[String]) -> Result<String> {
         .copied()
         .collect();
     if changes.len() > 1 {
-        return Err("conflicting waypoint file headers".into());
+        return Err(anyhow!("conflicting waypoint file headers"));
     }
     let header = changes.first().copied().unwrap_or_else(|| {
         if base_header.is_empty() {
@@ -89,7 +90,7 @@ pub fn merge_waypoints(base: &str, copies: &[String]) -> Result<String> {
             .filter(|value| value != &original)
             .collect();
         if edits.len() > 1 {
-            return Err(format!("conflicting waypoint edits: {key:?}").into());
+            return Err(anyhow!("conflicting waypoint edits: {key:?}"));
         }
         if let Some(value) = edits.first().copied().unwrap_or(original) {
             result.push(value.clone());
@@ -114,7 +115,7 @@ fn waypoint_files(profile: &Path) -> Result<BTreeSet<String>> {
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)?;
             if meta.file_type().is_symlink() {
-                return Err(format!("unexpected waypoint symlink: {}", path.display()).into());
+                return Err(anyhow!("unexpected waypoint symlink: {}", path.display()));
             }
             if meta.is_dir() {
                 scan(base, &path, result)?;
@@ -153,7 +154,7 @@ pub fn sync_waypoints(
         }
     };
     if state.version != STATE_VERSION {
-        return Err("unrecognized Xaero sync state version".into());
+        return Err(anyhow!("unrecognized Xaero sync state version"));
     }
     // A stable ID can move when nixrinth replaces an instance. A newly resolved
     // directory must receive the base, not delete data it has never seen.
@@ -181,7 +182,7 @@ pub fn sync_waypoints(
             .components()
             .all(|part| matches!(part, std::path::Component::Normal(_)))
         {
-            return Err(format!("invalid waypoint path in sync state: {relative}").into());
+            return Err(anyhow!("invalid waypoint path in sync state: {relative}"));
         }
         let base = state.files.get(relative).cloned().unwrap_or_default();
         let mut copies = Vec::new();
@@ -190,11 +191,10 @@ pub fn sync_waypoints(
             let path = checked_path(profile, &format!("xaero/minimap/{relative}"))?;
             let present = names[name].contains(relative);
             if !present && path.exists() {
-                return Err(format!(
+                return Err(anyhow!(
                     "unrecognized waypoint file; leaving it untouched: {}",
                     path.display()
-                )
-                .into());
+                ));
             }
             let mut text = if present {
                 fs::read_to_string(&path)?
@@ -238,7 +238,9 @@ pub fn sync_waypoints(
             }
         };
         if minecraft_running(profiles, proc)? {
-            return Err("Minecraft started during synchronization; retry after it closes".into());
+            return Err(anyhow!(
+                "Minecraft started during synchronization; retry after it closes"
+            ));
         }
         let mut file_updated = false;
         for ((id, path), current) in profiles.keys().zip(&destinations).zip(&copies) {

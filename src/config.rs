@@ -1,4 +1,5 @@
 use crate::Result;
+use anyhow::anyhow;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -64,26 +65,27 @@ pub fn absolute_path(path: &Path) -> bool {
 impl Config {
     pub fn validate(&self) -> Result<()> {
         if !absolute_path(&self.state_directory) {
-            return Err(
-                "state_directory must be an absolute path without . or .. components".into(),
-            );
+            return Err(anyhow!(
+                "state_directory must be an absolute path without . or .. components"
+            ));
         }
         for (id, path) in &self.instances {
             if !identifier(id) || !absolute_path(path) {
-                return Err(format!(
+                return Err(anyhow!(
                     "instance {id:?}: expected a single-component ID and absolute path"
-                )
-                .into());
+                ));
             }
         }
         let mut members = BTreeSet::new();
         for (name, group) in &self.groups {
             if !identifier(name) {
-                return Err(format!("invalid group name: {name:?}").into());
+                return Err(anyhow!("invalid group name: {name:?}"));
             }
             for id in &group.instances {
                 if !identifier(id) || !members.insert(id) {
-                    return Err(format!("group {name}: invalid or repeated instance ID {id:?}; an instance may belong to only one group").into());
+                    return Err(anyhow!(
+                        "group {name}: invalid or repeated instance ID {id:?}; an instance may belong to only one group"
+                    ));
                 }
             }
         }
