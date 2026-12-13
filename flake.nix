@@ -55,11 +55,12 @@
         };
 
         devShells.default = pkgs.mkShell {
-          packages = [
-            pkgs.cargo
-            pkgs.rustc
-            pkgs.rustfmt
-            pkgs.rust-analyzer
+          packages = with pkgs; [
+            cargo
+            cargo-edit
+            rustc
+            rustfmt
+            rust-analyzer
           ];
         };
       }
